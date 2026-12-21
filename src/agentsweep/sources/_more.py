@@ -3,7 +3,7 @@
 Grouped by storage shape:
   - _GenericSqliteSource: a single .db whose schema we don't hard-code — every
     text column of every table is scanned (Warp, Grok CLI, Kiro CLI, Zed).
-  - whole-file JSON (Codebuff, Plandex) and Gemini-style checkpoints (Qwen).
+  - whole-file JSON (Codebuff, Plandex, Rovo Dev CLI) and Gemini-style checkpoints (Qwen).
   - VS Code SQLite forks (Trae, Void) and a Cline fork (PearAI).
   - line-oriented text/JSONL (Grok Build, Junie, Mentat, JetBrains AI Assistant XML).
 
@@ -32,6 +32,7 @@ from ..preflight import (
     PEARAI_MARKERS,
     PLANDEX_MARKERS,
     QWEN_CODE_MARKERS,
+    ROVO_DEV_MARKERS,
     TRAE_MARKERS,
     VOID_MARKERS,
     WARP_MARKERS,
@@ -442,6 +443,55 @@ class CodebuffSource(Source):
 
     def iter_strings(self, path: Path) -> Iterator[tuple[int, KeyPath, str]]:
         yield from _iter_json_file_strings(path)
+
+    def apply_redactions(self, path: Path, redactions: list) -> str:
+        return _apply_json_file_redactions(path, redactions)
+
+    def content_format(self, path: Path) -> str:
+        return "json"
+
+
+class RovoDevSource(Source):
+    """Rovo Dev CLI stores whole JSON documents per session."""
+
+    name = "rovo-dev"
+    display_name = "Rovo Dev CLI"
+    process_markers = ROVO_DEV_MARKERS
+
+    def __init__(self, root: Path | None = None):
+        self.root = root or self.default_root()
+
+    @classmethod
+    def default_root(cls) -> Path:
+        return Path.home() / ".rovodev" / "sessions"
+
+    def files(self) -> list[Path]:
+        return sorted(self.iter_files())
+
+    def iter_files(self) -> Iterator[Path]:
+        # A prompt can also appear in the title and the end-of-session copy.
+        for session in self.root.glob("*"):
+            if session.is_symlink() or not session.is_dir():
+                continue
+            for name in ("session_context.json", "metadata.json"):
+                path = session / name
+                if not path.is_symlink() and path.is_file():
+                    yield path
+            transcripts = session / "session_end_transcripts"
+            if not transcripts.is_symlink():
+                for entry in transcripts.glob("*"):
+                    path = entry / "session_end_transcript.json"
+                    if (
+                        not entry.is_symlink()
+                        and not path.is_symlink()
+                        and path.is_file()
+                    ):
+                        yield path
+
+    def iter_strings(self, path: Path) -> Iterator[tuple[int, KeyPath, str]]:
+        yield from _iter_json_file_strings(
+            path, on_skip=lambda p: self._note_unscannable(p, unreadable=True)
+        )
 
     def apply_redactions(self, path: Path, redactions: list) -> str:
         return _apply_json_file_redactions(path, redactions)

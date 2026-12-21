@@ -223,17 +223,19 @@ def _apply_jsonl_redactions(
 _MAX_JSON_FILE_BYTES = 100_000_000
 
 
-def _iter_json_file_strings(path: Path) -> Iterator[tuple[int, KeyPath, str]]:
-    """Yield all string values from a whole-file JSON object/array."""
+def _iter_json_file_strings(
+    path: Path, *, on_skip: Callable[[Path], None] | None = None
+) -> Iterator[tuple[int, KeyPath, str]]:
+    """Yield JSON string values, optionally reporting documents skipped in full."""
     try:
         if path.stat().st_size > _MAX_JSON_FILE_BYTES:
+            if on_skip is not None:
+                on_skip(path)
             return
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return
-    try:
-        obj = json.loads(text)
-    except json.JSONDecodeError:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        if on_skip is not None:
+            on_skip(path)
         return
     yield from _walk_json(obj, [], 1)
 

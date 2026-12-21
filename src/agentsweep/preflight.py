@@ -197,6 +197,15 @@ CODEBUFF_MARKERS: tuple[str, ...] = (
     "/codebuff ",
 )
 
+ROVO_DEV_MARKERS: tuple[str, ...] = (
+    "acli rovodev",
+    "atlassian_cli_rovodev",
+    "rovodev run",
+    "rovodev.exe",
+    "rovo run",
+    "rovo.exe",
+)
+
 PLANDEX_MARKERS: tuple[str, ...] = (
     "plandex",
     "/plandex ",
