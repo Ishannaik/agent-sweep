@@ -158,6 +158,27 @@ def test_rovo_dev_history_round_trip(tmp_path: Path) -> None:
     assert json.loads(context.read_text(encoding="utf-8"))["latest_result"] == "Done"
 
 
+@pytest.mark.parametrize(
+    "case", ["truncated", "encoding", "missing", "oversized", "empty"]
+)
+def test_rovo_dev_reports_unscanned_documents(
+    tmp_path: Path, monkeypatch, case: str
+) -> None:
+    source = SOURCES["rovo-dev"](root=tmp_path)
+    path = tmp_path / "session_context.json"
+    if case != "missing":
+        path.write_bytes(
+            {"truncated": b'{"prompts":', "encoding": bytes([255])}.get(case, b"{}")
+        )
+    if case == "oversized":
+        monkeypatch.setattr("agentsweep.sources._helpers._MAX_JSON_FILE_BYTES", 1)
+
+    assert list(source.iter_strings(path)) == []
+    assert getattr(source, "unreadable_files", []) == (
+        [] if case == "empty" else [path]
+    )
+
+
 def test_rovo_dev_skips_linked_history(tmp_path: Path) -> None:
     source = SOURCES["rovo-dev"](root=tmp_path / "sessions")
     session = source.root / "session"

@@ -489,7 +489,9 @@ class RovoDevSource(Source):
                         yield path
 
     def iter_strings(self, path: Path) -> Iterator[tuple[int, KeyPath, str]]:
-        yield from _iter_json_file_strings(path)
+        yield from _iter_json_file_strings(
+            path, on_skip=lambda p: self._note_unscannable(p, unreadable=True)
+        )
 
     def apply_redactions(self, path: Path, redactions: list) -> str:
         return _apply_json_file_redactions(path, redactions)
