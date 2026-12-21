@@ -1,0 +1,10 @@
+{
+  "initial_prompt": "Check EXAMPLE_TOKEN",
+  "prompts": ["Check EXAMPLE_TOKEN"],
+  "message_history": [
+    {"kind": "request", "parts": [{"part_kind": "user-prompt", "content": "Check EXAMPLE_TOKEN"}]},
+    {"kind": "response", "parts": [{"part_kind": "text", "content": "Done"}]}
+  ],
+  "latest_result": "Done",
+  "is_subagent": false
+}

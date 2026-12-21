@@ -121,6 +121,59 @@ def test_codebuff_whole_file_json(tmp_path: Path) -> None:
     json.loads(f.read_text(encoding="utf-8"))
 
 
+def test_rovo_dev_history_round_trip(tmp_path: Path) -> None:
+    source = SOURCES["rovo-dev"]()
+    assert source.root == tmp_path / ".rovodev" / "sessions"
+    assert source.files() == []
+
+    session = source.root / "example-session"
+    session.mkdir(parents=True)
+    fixture = Path(__file__).parent / "fixtures" / "rovo-dev" / "sample.json"
+    data = fixture.read_text(encoding="utf-8").replace("EXAMPLE_TOKEN", SECRET)
+    context = session / "session_context.json"
+    context.write_text(data, encoding="utf-8")
+    metadata = session / "metadata.json"
+    metadata.write_text(json.dumps({"title": SECRET}), encoding="utf-8")
+    transcript = (
+        session / "session_end_transcripts" / "example" / "session_end_transcript.json"
+    )
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(data, encoding="utf-8")
+    (session / "other.json").write_text(data, encoding="utf-8")
+
+    assert source.files() == sorted([context, metadata, transcript])
+    assert (
+        1,
+        ["message_history", 0, "parts", 0, "content"],
+        f"Check {SECRET}",
+    ) in list(source.iter_strings(context))
+    for path in source.files():
+        before = path.read_text(encoding="utf-8")
+        _ok(source, path)
+        after = path.read_text(encoding="utf-8")
+        assert SECRET not in after
+        assert json.loads(after).keys() == json.loads(before).keys()
+        assert path.with_name(path.name + ".bak").read_text(encoding="utf-8") == before
+    assert source.files() == sorted([context, metadata, transcript])
+    assert json.loads(context.read_text(encoding="utf-8"))["latest_result"] == "Done"
+
+
+def test_rovo_dev_skips_linked_history(tmp_path: Path) -> None:
+    source = SOURCES["rovo-dev"](root=tmp_path / "sessions")
+    session = source.root / "session"
+    session.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    history = outside / "session_context.json"
+    history.write_text("{}", encoding="utf-8")
+    try:
+        (session / "session_context.json").symlink_to(history)
+        (source.root / "link").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation unavailable")
+    assert source.files() == []
+
+
 def test_plandex_whole_file_json(tmp_path: Path) -> None:
     root = tmp_path / "plandex-server"
     conv = root / "orgs" / "o1" / "plans" / "p1" / "conversation"
@@ -345,6 +398,7 @@ def test_all_new_sources_registered_with_distinct_roots() -> None:
         "zed",
         "codebuff",
         "plandex",
+        "rovo-dev",
         "qwen-code",
         "pearai",
         "trae",
