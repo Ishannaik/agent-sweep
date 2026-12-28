@@ -299,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:
         findings_out: list = []
         args.fix = False
         code = run(args, _findings_out=findings_out)
-        if code == 1 and not args.json and _interactive():
+        if code == 1 and not args.json and not args.format and _interactive():
             src, fbf = findings_out[0] if findings_out else (None, None)
             fixed = offer_redaction(args, source=src, found_by_file=fbf)
             if fixed is not None:
@@ -396,12 +396,12 @@ def _parse_run(verb: str, rest: list[str]) -> argparse.Namespace:
     )
     ap.add_argument(
         "--format",
-        choices=["sarif", "human"],
+        choices=["sarif", "ndjson", "human"],
         help="Emit findings in an interchange format instead of "
         "the default report: sarif = SARIF 2.1.0 for GitHub "
-        "code scanning and SARIF viewers (scan only). Pass "
-        "'human' to force the default report even when a "
-        'config file sets format = "sarif".',
+        "code scanning and SARIF viewers; ndjson = one JSON object per "
+        "finding, streamed as it is found (scan only). Pass "
+        "'human' to override a configured machine format.",
     )
     ap.add_argument(
         "--no-ignore",
@@ -476,11 +476,11 @@ def _parse_run(verb: str, rest: list[str]) -> argparse.Namespace:
 
     if args.source is not None and args.source not in _sources():
         ap.error(f"argument --source: invalid choice from config file: {args.source!r}")
-    if args.format is not None and args.format not in ("sarif", "human"):
+    if args.format is not None and args.format not in ("sarif", "ndjson", "human"):
         ap.error(f"argument --format: invalid choice from config file: {args.format!r}")
 
     # "human" is a CLI-only override that forces the default report even when
-    # a config file sets format = "sarif" — resolve it to the same "no format"
+    # a config file sets a machine format — resolve it to the same "no format"
     # state as never having set one, before it reaches any downstream check.
     if args.format == "human":
         args.format = None
@@ -511,7 +511,9 @@ def _parse_run(verb: str, rest: list[str]) -> argparse.Namespace:
 
     if args.format is not None:
         if args.json:
-            ap.error("cannot use --json with --format sarif; pick one output format")
+            ap.error(
+                f"cannot use --json with --format {args.format}; pick one output format"
+            )
         if args.fix:
             ap.error("--format is a scan output format; not valid with fix")
 
@@ -520,10 +522,13 @@ def _parse_run(verb: str, rest: list[str]) -> argparse.Namespace:
             ap.error("--report is a scan output option; not valid with fix")
         if args.format is not None:
             ap.error(
-                "cannot use --report with --format sarif; blast-radius is JSON-only"
+                f"cannot use --report with --format {args.format}; blast-radius is JSON-only"
             )
         # Contract: --report always emits machine JSON (with blast_radius).
         args.json = True
+
+    if args.format == "ndjson" and args.stats:
+        ap.error("cannot use --stats with --format ndjson; use --json instead")
 
     if args.all:
         if args.source is not None:
@@ -707,6 +712,11 @@ def _get_completion_parser() -> argparse.ArgumentParser:
     )
     scan_p.add_argument(
         "--json", action="store_true", help="Emit findings as JSON to stdout."
+    )
+    scan_p.add_argument(
+        "--format",
+        choices=["sarif", "ndjson", "human"],
+        help="Select a scan output format.",
     )
     scan_p.add_argument(
         "--report",

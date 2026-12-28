@@ -341,6 +341,10 @@ agentsweep scan --json --output /tmp/report.json
 agentsweep scan --format sarif -o agentsweep.sarif
 agentsweep scan --all --format sarif -o agentsweep.sarif
 
+# Stream one JSON object per finding (scan only)
+agentsweep scan --format ndjson
+agentsweep scan --all --format ndjson -o findings.ndjson
+
 # Skip .agentsweepignore files
 agentsweep scan --no-ignore
 
@@ -363,6 +367,19 @@ NO_COLOR=1 agentsweep scan
 ```
 
 `|| true` keeps the upload step reachable. `scan` exits 1 when it finds something, and you want the SARIF to report that rather than the step failing.
+
+#### NDJSON for streaming consumers
+
+`--format ndjson` emits one independently parseable JSON object per finding,
+with the same fields and masked preview as `--json`. Records are written and
+flushed as findings are discovered, rather than accumulated into a final
+array. Parallel scans may emit them in a different order from run to run.
+
+A clean scan emits no records. Diagnostics go to stderr, and exit codes are
+the same as for `--json` (0 = clean, 1 = findings, 2 = error). With `-o`, the
+report file is replaced only after the scan completes successfully.
+NDJSON is scan-only and cannot be combined with `--json`, `--report`, or
+`--stats`.
 
 ### Use with pre-commit
 
@@ -519,9 +536,10 @@ Lookup order (first file found wins, values are never merged across files):
 Precedence: **CLI flag > config file > built-in default, applied per option.**
 A flag you pass on the command line always overrides the config file's value
 for *that same option* — it does not clear other configured options. A
-configured `format = "sarif"` is skipped entirely (not merged, not erroring)
-on `fix`, `--json`, or `--report` invocations, since those are incompatible
-with SARIF output; it only ever applies to a plain `scan`.
+configured machine format (`sarif` or `ndjson`) is skipped entirely (not
+merged, not erroring) on `fix`, `--json`, or `--report` invocations, since
+those are incompatible with interchange formats. Use `--format human` to
+explicitly select the default report.
 
 `--allow-production`, `--force`, and `--no-backup` can **never** be set from
 a config file, even if present in one (agentsweep drops them with a warning)
