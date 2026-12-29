@@ -157,7 +157,9 @@ def safe_write(
       - Audit: appends a record to ~/.agentsweep/audit.jsonl with
         SHA256 of both versions.
     """
-    original_bytes = path.read_bytes()
+    with path.open("rb") as orig_file:
+        st_before = os.fstat(orig_file.fileno())
+        original_bytes = orig_file.read()
     original_hash = _sha256(original_bytes)
 
     if isinstance(new_content, bytes):
@@ -265,6 +267,21 @@ def safe_write(
             f.write(new_bytes)
             f.flush()
             os.fsync(f.fileno())
+        try:
+            st_after = path.stat()
+        except FileNotFoundError:
+            raise SafetyError(
+                f"{path.name} disappeared during rewrite; refusing to replace."
+            ) from None
+        if (
+            st_after.st_ino != st_before.st_ino
+            or st_after.st_size != st_before.st_size
+            or st_after.st_mtime_ns != st_before.st_mtime_ns
+        ):
+            raise SafetyError(
+                f"{path.name} was modified during rewrite; refusing to replace "
+                f"to avoid losing concurrent writes."
+            )
         os.replace(tmp_path, path)
     except Exception:
         if tmp_path.exists():
