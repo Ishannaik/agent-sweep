@@ -162,3 +162,31 @@ def test_round_trip_preserves_structure(tmp_path: Path) -> None:
     for line in target.read_text(encoding="utf-8").splitlines():
         if line.strip():
             json.loads(line)
+
+
+def test_safe_write_refuses_replace_when_file_modified_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    target = tmp_path / "session.jsonl"
+    original = '{"n": 1, "text": "PLACEHOLDER"}\n{"n": 2, "text": "x"}\n'
+    target.write_text(original, encoding="utf-8")
+    redacted = '{"n": 1, "text": "[REDACTED:x]"}\n{"n": 2, "text": "x"}\n'
+
+    real_mkstemp = tempfile.mkstemp
+
+    def mkstemp_after_append(*args, **kwargs):
+        with target.open("ab") as transcript:
+            transcript.write(b'{"late": true}\n')
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkstemp", mkstemp_after_append)
+
+    with pytest.raises(SafetyError, match="modified during rewrite"):
+        safe_write(target, redacted, backup=True, fmt="jsonl")
+
+    # Concurrent append must be preserved and no stale .bak/.tmp left behind.
+    assert b'"late"' in target.read_bytes()
+    assert not (tmp_path / "session.jsonl.bak").exists()
+    assert list(tmp_path.glob(".session.jsonl.*.tmp")) == []
