@@ -7,11 +7,14 @@ parses flags and hands the parsed namespace to run(); ui owns rendering.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
+from contextlib import ExitStack, suppress
 import difflib
 from typing import TypeAlias, cast
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -39,6 +42,7 @@ DEFAULT_REPORT_NAME = "agentsweep-report.txt"
 JsonObject: TypeAlias = dict[str, object]
 JsonList: TypeAlias = list[JsonObject]
 JsonPayload: TypeAlias = JsonList | JsonObject
+StreamFinding: TypeAlias = Callable[[Path, int, list, Finding], None]
 
 
 def _opt(args, name: str, default=None):
@@ -64,6 +68,7 @@ def run(
     output: Path | None = _opt(args, "output")
 
     as_sarif = _opt(args, "format") == "sarif"
+    as_ndjson = _opt(args, "format") == "ndjson"
     if as_sarif and getattr(args, "stats", False):
         print(
             "error: --stats is not supported in SARIF mode; "
@@ -71,9 +76,8 @@ def run(
             file=sys.stderr,
         )
         return 2
-    # Both machine formats share every no-banner/no-styling branch below; they
-    # differ only in what an empty result set looks like on stdout.
-    machine = bool(args.json) or as_sarif
+    # Machine formats share the no-banner/no-styling branches below.
+    machine = bool(args.json) or as_sarif or as_ndjson
 
     def _print_empty_machine_output() -> None:
         # stdout must stay parseable in every machine-format run, including
@@ -121,6 +125,11 @@ def run(
                 )
     else:
         files = list(source.iter_files())
+    if as_ndjson:
+        if not files:
+            print(f"No history files found under {source.root}", file=sys.stderr)
+        return _run_ndjson(args, [(args.source, source, files)] if files else [])
+
     if not files:
         print(f"No history files found under {source.root}", file=sys.stderr)
         stats_flag = getattr(args, "stats", False)
@@ -422,6 +431,7 @@ def run_all(args) -> int:
     """
     output: Path | None = _opt(args, "output")
     as_sarif = _opt(args, "format") == "sarif"
+    as_ndjson = _opt(args, "format") == "ndjson"
     if as_sarif and _opt(args, "stats", False):
         print(
             "error: --stats is not supported in SARIF mode; "
@@ -429,7 +439,7 @@ def run_all(args) -> int:
             file=sys.stderr,
         )
         return 2
-    as_json = bool(_opt(args, "json", False)) or as_sarif
+    as_json = bool(_opt(args, "json", False)) or as_sarif or as_ndjson
     report = getattr(args, "report", False)
     detected_only = bool(_opt(args, "detected", False))
     no_ignore = bool(_opt(args, "no_ignore", False))
@@ -457,6 +467,8 @@ def run_all(args) -> int:
             else "no sources available to scan"
         )
         print(msg, file=sys.stderr)
+        if as_ndjson:
+            return _run_ndjson(args, [])
         stats_flag = _opt(args, "stats", False)
         exit_code = 0
         if as_json:
@@ -558,6 +570,11 @@ def run_all(args) -> int:
     ]
 
     total_files = sum(len(f) for _, _, f in discovered)
+
+    if as_ndjson:
+        if total_files == 0:
+            print("No history files found under any selected source", file=sys.stderr)
+        return _run_ndjson(args, discovered)
 
     if total_files == 0:
         print("No history files found under any selected source", file=sys.stderr)
@@ -1090,14 +1107,15 @@ def _scan_file(
     *,
     exclude_rules: set[str] | None = None,
     only_rules: set[str] | None = None,
+    stream_finding: StreamFinding | None = None,
 ) -> tuple[Path, list[tuple[int, list, str, Finding]], int, int, bool]:
     """Scan a single file; safe to call from a thread pool worker.
 
     Returns (path, findings_list, strings_scanned, suppressed_count, truncated).
     `truncated` is True when the per-file scan budget was hit and the rest of
-    the file was skipped. Callbacks are NOT invoked here — the caller dispatches
-    them on the main thread after each future completes, so Rich Live is never
-    touched from a worker thread.
+    the file was skipped. UI callbacks are dispatched by the caller on the main
+    thread. The optional stream_finding callback runs in the scanning thread
+    and must be thread-safe; streamed findings are not retained in items.
     """
     exclude_rules = exclude_rules or set()
 
@@ -1125,7 +1143,10 @@ def _scan_file(
                 if ignores.matches(finding.rule, finding.value, fp, relpath):
                     suppressed += 1
                     continue
-            items.append((line_num, keypath, value, finding))
+            if stream_finding is None:
+                items.append((line_num, keypath, value, finding))
+            else:
+                stream_finding(f, line_num, keypath, finding)
         if scanned_chars > _MAX_FILE_SCAN_CHARS:
             truncated = True
             break
@@ -1148,6 +1169,7 @@ def _scan_all(
     *,
     exclude_rules: set[str] | None = None,
     only_rules: set[str] | None = None,
+    stream_finding: StreamFinding | None = None,
 ) -> tuple[dict[Path, list[tuple[int, list, str, Finding]]], int, int, list[Path]]:
     out: dict[Path, list[tuple[int, list, str, Finding]]] = {}
     strings_scanned = 0
@@ -1166,6 +1188,7 @@ def _scan_all(
                 ignores,
                 exclude_rules=exclude_rules,
                 only_rules=only_rules,
+                stream_finding=stream_finding,
             )
             strings_scanned += sc
             suppressed += sup
@@ -1187,6 +1210,7 @@ def _scan_all(
                 ignores,
                 exclude_rules=exclude_rules,
                 only_rules=only_rules,
+                stream_finding=stream_finding,
             ): f
             for f in files
         }
@@ -1273,26 +1297,128 @@ def _group_findings(found_by_file: dict) -> dict:
     return groups
 
 
+def _json_finding(
+    source: Source, path: Path, line_num: int, keypath: list, finding: Finding
+) -> JsonObject:
+    return {
+        "source": source.name,
+        "fingerprint": ignore_mod.fingerprint(
+            ui.rel(path, source.root), line_num, finding.rule
+        ),
+        "file": str(path),
+        "line": line_num,
+        "keypath": keypath,
+        "rule": finding.rule,
+        "display": finding.display,
+        "masked": finding.masked,
+    }
+
+
 def _json_payload(found_by_file: dict, source: Source) -> JsonList:
-    payload: JsonList = []
-    for path, items in found_by_file.items():
-        relpath = ui.rel(path, source.root)
-        for line_num, keypath, _val, finding in items:
-            payload.append(
-                {
-                    "source": source.name,
-                    "fingerprint": ignore_mod.fingerprint(
-                        relpath, line_num, finding.rule
-                    ),
-                    "file": str(path),
-                    "line": line_num,
-                    "keypath": keypath,
-                    "rule": finding.rule,
-                    "display": finding.display,
-                    "masked": finding.masked,
-                }
-            )
-    return payload
+    return [
+        _json_finding(source, path, line_num, keypath, finding)
+        for path, items in found_by_file.items()
+        for line_num, keypath, _val, finding in items
+    ]
+
+
+def _run_ndjson(args, discovered: list[tuple[str, Source, list[Path]]]) -> int:
+    """Stream one masked record per finding without retaining a scan report."""
+    output: Path | None = _opt(args, "output")
+    no_ignore = bool(_opt(args, "no_ignore", False))
+    exclude_rules = set(_opt(args, "exclude_rule", set()))
+    only_rules = _opt(args, "only_rule", None)
+    only_rules = set(only_rules) if only_rules else None
+    count = 0
+    lock = threading.Lock()
+    temp_path: Path | None = None
+    try:
+        with ExitStack() as stack:
+            stream = sys.stdout
+            if output is not None:
+                # Don't truncate a user-selected path before scanning it.
+                # Commit the report only after the scan and writer succeed.
+                temp = stack.enter_context(
+                    tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        newline="\n",
+                        delete=False,
+                        dir=output.parent,
+                        prefix=".agentsweep-",
+                        suffix=".ndjson.tmp",
+                    )
+                )
+                temp_path = Path(temp.name)
+                stream = temp
+
+            def scan_source(entry: tuple[str, Source, list[Path]]) -> tuple[int, int]:
+                _, source, files = entry
+                ignores = (
+                    ignore_mod.IgnoreSet()
+                    if no_ignore
+                    else ignore_mod.load([source.root, Path.cwd()])
+                )
+
+                def emit(
+                    path: Path, line_num: int, keypath: list, finding: Finding
+                ) -> None:
+                    nonlocal count
+                    record = _json_finding(source, path, line_num, keypath, finding)
+                    # Workers may discover records concurrently. Keep a whole
+                    # newline-delimited record and its flush under one lock.
+                    with lock:
+                        print(json.dumps(record), file=stream, flush=True)
+                        count += 1
+
+                _, _, suppressed, truncated = _scan_all(
+                    source,
+                    files,
+                    ignores,
+                    exclude_rules=exclude_rules,
+                    only_rules=only_rules,
+                    stream_finding=emit,
+                )
+                return suppressed, len(truncated)
+
+            if len(discovered) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(discovered))) as pool:
+                    summaries = list(pool.map(scan_source, discovered))
+            else:
+                summaries = [scan_source(entry) for entry in discovered]
+
+        if output is not None and temp_path is not None:
+            temp_path.replace(output)
+            temp_path = None
+    except OSError as exc:
+        if output is None and isinstance(exc, BrokenPipeError):
+            # A failed flush may leave data buffered. Redirect stdout to avoid
+            # another EPIPE during interpreter shutdown changing the exit code.
+            with suppress(OSError, ValueError):
+                with open(os.devnull, "w", encoding="utf-8") as devnull:
+                    os.dup2(devnull.fileno(), sys.stdout.fileno())
+        print(f"Could not stream NDJSON: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if temp_path is not None:
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+
+    suppressed = sum(summary[0] for summary in summaries)
+    truncated_count = sum(summary[1] for summary in summaries)
+    if truncated_count:
+        print(
+            f"warning: {truncated_count} file(s) exceeded the scan budget and were truncated",
+            file=sys.stderr,
+        )
+    sources = [source for _, source, _ in discovered]
+    _warn_unscannable(sources, machine=True)
+    _warn_leftover_backups_multi(sources, as_json=True)
+    if output is not None:
+        print(f"{count} finding(s) written to {output}", file=sys.stderr)
+    if suppressed:
+        print(f"({suppressed} suppressed by .agentsweepignore)", file=sys.stderr)
+    return 1 if count else 0
 
 
 def _stats_payload(found_by_file: dict, source_key: str | None = None) -> JsonObject:
