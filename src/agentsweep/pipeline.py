@@ -1391,6 +1391,12 @@ def _run_ndjson(args, discovered: list[tuple[str, Source, list[Path]]]) -> int:
             temp_path.replace(output)
             temp_path = None
     except OSError as exc:
+        if output is None and isinstance(exc, BrokenPipeError):
+            # A failed flush may leave data buffered. Redirect stdout to avoid
+            # another EPIPE during interpreter shutdown changing the exit code.
+            with suppress(OSError, ValueError):
+                with open(os.devnull, "w", encoding="utf-8") as devnull:
+                    os.dup2(devnull.fileno(), sys.stdout.fileno())
         print(f"Could not stream NDJSON: {exc}", file=sys.stderr)
         return 2
     finally:

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -248,3 +251,34 @@ def test_output_failure_does_not_leave_temporary_file(tmp_path, capsys):
     assert dest.is_dir()
     assert list(tmp_path.glob(".agentsweep-*.ndjson.tmp")) == []
     assert capsys.readouterr().out == ""
+
+
+def test_closed_stdout_pipe_preserves_exit_code(tmp_path):
+    root = tmp_path / "history"
+    _seed(root, AWS_KEY)
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        # An already closed reader reliably produces EPIPE on the first flush.
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "agentsweep",
+                "scan",
+                "--root",
+                str(root),
+                "--format",
+                "ndjson",
+            ],
+            stdout=write_fd,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    finally:
+        os.close(write_fd)
+    assert result.returncode == 2
+    assert "Could not stream NDJSON" in result.stderr
+    assert "Exception ignored" not in result.stderr
